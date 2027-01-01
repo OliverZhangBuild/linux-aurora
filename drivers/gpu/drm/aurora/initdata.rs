@@ -10,7 +10,8 @@ use crate::abi::{
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
 };
 use crate::chip::{
-    ChipSpec, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC, CHIP_F_IDLE_POWER_OFF, PAGE_MASK,
+    ChipSpec, ClassicGpuTelemetry, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC,
+    CHIP_F_IDLE_POWER_OFF, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE,
 };
 use crate::uat::{
@@ -2076,6 +2077,47 @@ fn encode_classic_aux_table(
     }
 }
 
+/// Validate a Classic single-die 64-entry GPU temperature sensor inventory mask:
+/// the die-0 mask must be non-empty and the die-1 mask must be zero.
+#[inline]
+pub(crate) const fn classic_gpu_telemetry_valid(telemetry: &ClassicGpuTelemetry) -> bool {
+    telemetry.inventory[0] != 0 && telemetry.inventory[1] == 0
+}
+
+const _: () = assert!(
+    classic_gpu_telemetry_valid(&crate::chip::CLASSIC_G16G_GPU_TELEMETRY)
+        && !classic_gpu_telemetry_valid(&ClassicGpuTelemetry { inventory: [0, 0] })
+        && !classic_gpu_telemetry_valid(&ClassicGpuTelemetry {
+            inventory: [0x0000_6b79, 1],
+        })
+);
+
+/// Program the Classic GPU temperature telemetry sensor inventory mask into
+/// POWER_PERFORMANCE: the metrology-chain inventory mask word (legacy 0x3b58, relocated
+/// 0x3ba0 on G16G) and its enable word (legacy 0x3b60, relocated 0x3ba8).
+///
+/// The inventory mask is validated against the single-die 64-entry Classic sensor table
+/// before any byte is written.  Layouts that do not opt in (`gpu_telemetry == None`) and
+/// layouts whose sensor tables are relocated (G15C/G15D:
+/// `power_sensor_mask_shift`/`power_temp_shift`) are refused, so the legacy G16G offsets
+/// never land in another part's two-word inventory mask.  The fast-die sensor selection
+/// masks, limiter and POWER object stay at their firmware defaults.
+pub(crate) fn classic_apply_gpu_telemetry(
+    cl: &ClassicLayout, telemetry: &ClassicGpuTelemetry, pwr: &mut [u8],
+) {
+    if cl.gpu_telemetry.is_none() || cl.power_sensor_mask_shift != 0 || cl.power_temp_shift != 0 {
+        return;
+    }
+    if !classic_gpu_telemetry_valid(telemetry) {
+        return;
+    }
+    if pwr.len() < c27_pwr_off_for(0x3b60, cl) + 4 {
+        return;
+    }
+    put_u64(pwr, c27_pwr_off_for(0x3b58, cl), telemetry.inventory[0]);
+    put_u32(pwr, c27_pwr_off_for(0x3b60, cl), 1);
+}
+
 pub(crate) fn populate_classic_bundle(
     spec: &ChipSpec, sgx_phys: u64, uat: Option<&Uat>, opp: &OppTable, num_cores_total: u32,
     out: &mut InitData,
@@ -2323,6 +2365,11 @@ pub(crate) fn populate_classic_bundle(
             d 0x6ac8 => 1,
             d 0x62b4 => opp.count as u32,
         );
+    }
+    if let Some(cl_spec) = spec.classic {
+        if let Some(telemetry) = cl_spec.gpu_telemetry {
+            classic_apply_gpu_telemetry(cl_spec, telemetry, pwr);
+        }
     }
 
     wr!(priv_buf; d 0x1000 => abi::DEVCTL_CLASSIC_NOP, d 0x0020 => 1);
