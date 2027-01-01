@@ -119,14 +119,14 @@ struct apple_pcie {
 	const struct hw_info *hw;
 	struct pci_config_window *cfg;
 	int nvecs;
-	bool t8132_sleep_down;
+	bool t8132_sleep, t8132_sleep_down, t8132_host_failed;
 };
 
 struct apple_pcie_port {
 	struct apple_pcie *pcie;
 	char *base, *phy;
 	int idx, sid_map_sz;
-	bool link_failed, irq_disabled;
+	bool link_failed, irq_disabled, sleep_clock_failed;
 	u32 saved_intmask, saved_rid2sid[RIDS];
 	struct gpio_desc *sleep_perst, *sleep_clkreq;
 	struct device *sleep_dart;
@@ -346,8 +346,14 @@ static bool pm_resume_via_firmware(void)
 	return via_firmware;
 }
 
+static bool apcie_raise_failed;
 static bool s2idle_apcie_lowered;
 static bool s2idle_ans_failed;
+
+static bool apple_sleep_apcie_raise_failed(void)
+{
+	return via_firmware && apcie_raise_failed;
+}
 
 static bool apple_sleep_s2idle_apcie_lowered(void)
 {
@@ -431,6 +437,9 @@ static void boot(void)
 	memset(fns, 0, sizeof(fns));
 	memset(ups, 0, sizeof(ups));
 	fail_port = -1;
+	pcie.t8132_sleep = true;
+	pcie.t8132_host_failed = false;
+	apcie_raise_failed = false;
 	for (int i = 0; i < PORTS; i++) {
 		struct apple_pcie_port *p = &ports[i];
 
@@ -487,6 +496,7 @@ static void check_up(int i)
 {
 	struct apple_pcie_port *p = &ports[i];
 
+	assert(!p->sleep_clock_failed);
 	assert(!p->link_failed && !p->irq_disabled && !perst[i].asserted);
 	assert(darts[i].resumed && !darts[i].gated && rps[i].restored);
 	assert(!rps[i].disconnected && !fns[i].disconnected);
@@ -630,6 +640,23 @@ int main(void)
 	}
 	s2idle_apcie_lowered = false;
 	s2idle_ans_failed = false;
+
+	/* Deep APCIe shared raise failure disconnects every port and blocks root scans */
+	boot();
+	assert(!apple_pcie_t8132_suspend_noirq(&pcie));
+	lose_power();
+	apcie_raise_failed = true;
+	assert(!apple_pcie_t8132_resume_noirq(&pcie));
+	assert(pcie.t8132_host_failed);
+	for (int i = 0; i < PORTS; i++) {
+		check_lost(i);
+		assert(ports[i].sleep_clock_failed && perst[i].asserted);
+		assert(!reads[i] && !writes[i] && !dbi_writes[i]);
+		assert(!ups[i] && !darts[i].resumed && darts[i].gated);
+	}
+	for (int slot = 0; slot < 32; slot++)
+		assert(apple_pcie_t8132_port_lost(&pcie, &root_bus, PCI_DEVFN(slot, 0)));
+	apcie_raise_failed = false;
 
 	puts("PASS: T8132 APCIe deep sleep, failed restores and the sleep after them");
 	return 0;
